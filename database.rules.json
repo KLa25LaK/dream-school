@@ -1,0 +1,10 @@
+{
+  "rules": {
+    "s": {
+      "$session": {
+        ".read": true,
+        ".write": true
+      }
+    }
+  }
+}
