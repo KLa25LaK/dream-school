@@ -4,6 +4,19 @@ const qs = new URLSearchParams(location.search);
 const SESSION = (qs.get("s") || "main").replace(/[^a-zA-Z0-9_-]/g, "") || "main";
 const TEACHER = qs.has("teacher");
 const VIEW = qs.get("view");
+// 老師觀看：?watch=組別 顯示台韓兩個畫面；?watch=組別&as=TW|KR 是其中一個（只能看，不能按）
+const WATCH = qs.get("watch") && /^[1-8]$/.test(qs.get("watch")) ? qs.get("watch") : null;
+const SPEC = WATCH && /^(TW|KR)$/.test(qs.get("as") || "") ? qs.get("as") : null;
+const WALL = WATCH && !SPEC;
+const CTL = SPEC && qs.get("ctl") === "1"; // 老師操作：可以替這組翻頁、表決
+const NAV_ACTS = ["start", "close", "more", "next", "prev", "reveal", "wyrnext", "cd"];
+const manual = r => !!(r && r.meta && r.meta.manual);
+// 切換自動／手動。切回自動時，如果時間已經過了，就從現在開始顯示 30 秒決議公告
+function setManual(g, meta, on) {
+  const st = meta && meta.step && STEPS[meta.step - 1];
+  const expired = st && !st.final && !meta.closedAt && now() > (meta.at || 0) + st.min * 60000;
+  S.update(`s/${SESSION}/g/${g}/meta`, { manual: on, closedAt: !on && expired ? now() : (meta && meta.closedAt) || null });
+}
 const GROUPS = 8;
 const app = document.getElementById("app");
 const cdEl = document.getElementById("cd");
@@ -17,8 +30,8 @@ const lget = (k, d) => { try { return localStorage.getItem(k) || d; } catch (e) 
 const lset = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 
 const ME_KEY = "ds-me-" + SESSION;
-let me = store.get(ME_KEY, null); // {pid, group}
-let lang = lget("ds-lang", (navigator.language || "en").startsWith("ko") ? "ko" : (navigator.language || "").startsWith("zh") ? "zh" : "en");
+let me = SPEC ? { pid: "__spec_" + SPEC, group: Number(WATCH), spec: SPEC } : store.get(ME_KEY, null); // {pid, group}
+let lang = /^(zh|ko|en)$/.test(qs.get("lang") || "") ? qs.get("lang") : lget("ds-lang", (navigator.language || "en").startsWith("ko") ? "ko" : (navigator.language || "").startsWith("zh") ? "zh" : "en");
 
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const fmt = (s, v) => v ? String(s).replace(/\{(\w+)\}/g, (_, k) => v[k] ?? "") : s;
@@ -157,7 +170,8 @@ function doneBlock(r, key, label) {
   return `<section class="card"><button class="btn big ${on ? "yel" : ""}" data-act="done" data-k="${key}">${on ? "✓ " : ""}${esc(L(label))}</button>
     ${progress(elig, new Set(Object.keys(d).filter(k => d[k])))}</section>`;
 }
-const isNav = r => { const n = navigatorOf(r); return n && n.id === me.pid; };
+const mySide = r => SPEC || ((members(r).find(m => m.id === me.pid) || {}).side) || "TW";
+const isNav = r => { if (CTL) return true; const n = navigatorOf(r); return n && n.id === me.pid; };
 function cdButton(r, label) {
   return isNav(r) ? `<button class="btn big yel" data-act="cd">${esc(L(label))}</button>` : "";
 }
@@ -460,8 +474,8 @@ function fullPack(r, group) {
 function langBody(r, code) {
   const list = code === "zh" ? PHRASES_ZH : PHRASES_KO;
   const teachSide = code === "zh" ? "TW" : "KR";
-  const mem = members(r), mine = mem.find(m => m.id === me.pid);
-  const teacher = mine && mine.side === teachSide;
+  const mem = members(r);
+  const teacher = mySide(r) === teachSide;
   const cur = list.find(p => p.id === (r.lang && r.lang[code])) || null;
   const learners = mem.filter(m => m.side !== teachSide);
   const learned = (r.learn && r.learn[code]) || {};
@@ -630,7 +644,7 @@ const STEPS = [
       D("Add one dish from your country to the lunch menu.", "選一道你國家的菜放進午餐。", "우리나라 음식 하나를 급식에 넣어요."),
       D("Talk: “Once, my teacher…” (no real names!)", "討論：「有一次，我的老師……」（不說真名！）", "토론: '한번은 우리 선생님이…' (실명 금지!)")],
     say: ["A good teacher should ___.", "Once, my teacher ___."],
-    body: r => { const m = members(r).find(x => x.id === me.pid), side = m ? m.side : "TW";
+    body: r => { const side = mySide(r);
       return fxBlock(r, "like", optsFor(r, "like", LIKE), 2, D("Teachers MUST", "老師必須", "선생님은 꼭"), "like", { own: true }) + fxBlock(r, "sleepy", optsFor(r, "sleepy", SLEEPY), 2, D("Teachers must NEVER", "老師絕對不可以", "선생님은 절대"), null, { own: true }) +
         voteBlock(r, "lunch" + side, LUNCH[side], 1, D("A dish from your country", "一道你國家的菜", "우리나라 음식"), { voters: members(r).filter(x => x.side === side && online(x)) }) + packTeacher(r) + packLunch(r); },
     reveal: r => packTeacher(r) + packLunch(r),
@@ -663,7 +677,7 @@ const STEPS = [
 function langSelect() {
   return `<select id="langsel" aria-label="Language">${[["zh", "中文"], ["ko", "한국어"], ["en", "English"]].map(([v, t]) => `<option value="${v}" ${lang === v ? "selected" : ""}>${t}</option>`).join("")}</select>`;
 }
-const localBar = () => S.local ? `<div class="local">${esc(tr("localMode"))}</div>` : "";
+const localBar = () => (SPEC ? `<div class="local spec">👀 ${esc(L({ en: "Teacher view", zh: "老師觀看", ko: "교사 보기" }))} · ${esc(L(T[SPEC]))} ${esc(L({ en: "side", zh: "視角", ko: "시점" }))}</div>` : "") + (S.local && !SPEC ? `<div class="local">${esc(tr("localMode"))}</div>` : "");
 
 let joinState = { side: null, group: null, err: false };
 function viewJoin() {
@@ -718,13 +732,15 @@ function closedAt(r) {
   const st = STEPS[r.meta.step - 1];
   if (!st || st.final) return null;
   if (r.meta.closedAt) return r.meta.closedAt;
+  if (manual(r)) return null;
   const end = (r.meta.at || now()) + st.min * 60000;
   return now() >= end ? end : null;
 }
 function viewStep(r) {
   const n = r.meta.step, st = STEPS[n - 1];
-  const nav = navigatorOf(r), mine = nav && nav.id === me.pid;
+  const nav = navigatorOf(r), mine = isNav(r);
   const order = speakOrder(r), ca = closedAt(r);
+  const youLbl = CTL ? `👀 ${esc(L({ en: "Teacher", zh: "老師", ko: "교사" }))}` : `${esc(tr("nav"))}: ${esc(tr("you"))}`;
   const head = `${localBar()}<header class="top"><div class="in"><div class="bar"><span>${esc(tr("groupN", { n: me.group }))} · ${esc(tr("agenda", { a: n, b: STEPS.length }))}</span><span id="timer" class="timer">--:--</span>${langSelect()}</div>
     <h1>${esc(L(st.title))}</h1>${lang !== "en" ? `<p class="en1">${esc(st.title.en)}</p>` : ""}</div></header>`;
   const hqBar = n > 1 ? hq(r, n, st.hqx && !ca ? st.hqx(r) : "") : "";
@@ -738,22 +754,22 @@ function viewStep(r) {
       <nav class="navbar"><div class="in" style="flex-direction:column;align-items:stretch">
       <p class="msg" id="autonext" style="text-align:center"></p>
       <div style="display:flex;gap:10px;align-items:center">
-      ${mine ? `<button class="btn ghost small" data-act="more">+1 min</button><span class="msg"><b>${esc(tr("nav"))}: ${esc(tr("you"))}</b></span><button class="btn next" data-act="next">${esc(tr("nextAgenda"))} →</button>`
+      ${mine ? `<button class="btn ghost small" data-act="more">+1 min</button><span class="msg"><b>${youLbl}</b></span><button class="btn next" data-act="next">${esc(tr("nextAgenda"))} →</button>`
         : `<span class="msg">${nav ? chip(nav) : ""} ${esc(tr("waitNav", { n: nav ? nav.name : "?" }))}</span>`}
       </div></div></nav>`;
   }
   return head + `<main class="wrap">${hqBar}
-      ${mine ? `<div class="navnote">${bi(T.youNav)}</div>` : ""}
+      ${mine && !CTL ? `<div class="navnote">${bi(manual(r) ? T.youNavM : T.youNav)}</div>` : ""}
       <section class="card do"><h2>${bi(T.doThis)}</h2><ol>${st.do.map(d => `<li>${bi(d)}</li>`).join("")}</ol>
-        ${st.final ? "" : `<p class="rule">⏱ ${bi(T.ruleTime)}</p>`}
+        ${st.final ? "" : `<p class="rule">⏱ ${bi(manual(r) ? T.ruleTimeM : T.ruleTime)}</p>`}
         <div class="order"><span class="lab">${esc(tr("order"))}:</span>${order.map((m, i) => chip(m, i === 0 ? " ①" : "")).join("")}</div>
         ${st.say ? `<div class="say"><b>${esc(tr("say"))}</b>${st.say.map(s => `<p>“${esc(s)}”</p>`).join("")}</div>` : ""}
       </section>
       ${st.body(r)}
       <div class="foot"><button data-act="leave">${esc(tr("leave"))}</button></div>
     </main>
-    <nav class="navbar"><div class="in"><div style="display:flex;gap:10px;align-items:center;width:100%">
-      ${mine ? `${n > 1 ? `<button class="btn ghost small" data-act="prev">${esc(tr("back"))}</button>` : ""}<span class="msg"><b>${esc(tr("nav"))}: ${esc(tr("you"))}</b></span>${st.final ? "" : `<button class="btn next" data-act="close">${esc(tr("closeNow"))} ✓</button>`}`
+    <nav class="navbar"><div class="in" style="flex-direction:column;align-items:stretch"><p class="tum" id="tu" hidden>⏰ ${bi(T.timeUpM)}</p><div style="display:flex;gap:10px;align-items:center;width:100%">
+      ${mine ? `${n > 1 ? `<button class="btn ghost small" data-act="prev">${esc(tr("back"))}</button>` : ""}<span class="msg"><b>${youLbl}</b></span>${st.final ? "" : `<button class="btn next" data-act="close">${esc(tr("closeNow"))} ✓</button>`}`
         : `<span class="msg">${nav ? chip(nav) : ""} ${esc(tr("waitNav", { n: nav ? nav.name : "?" }))}</span>`}
     </div></div></nav>`;
 }
@@ -773,12 +789,29 @@ function viewDash(all) {
       ${mem.length ? `<p>${esc(L(T.TW))} ${mem.filter(m => m.side === "TW").length} · ${esc(L(T.KR))} ${mem.filter(m => m.side === "KR").length} · ${esc(tr("tOnline"))} ${on}</p>
       ${st ? `<p><b>${esc(L(st.title))}</b><br><span class="${late ? "late" : "hint"}">${Math.floor(el / 60)}:${String(el % 60).padStart(2, "0")} / ${st.min}:00</span></p>` : ""}
       <p class="hint">${esc(L(school(r).name))}</p>` : `<p class="hint">${esc(tr("tEmpty"))}</p>`}
-      <div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn small" href="?${SESSION !== "main" ? "s=" + SESSION + "&" : ""}view=${g}" target="_blank" rel="noopener">${esc(tr("tView"))}</a>
+      <p><span class="wseg"><button class="${r && r.meta && r.meta.manual ? "" : "on"}" data-act="dman" data-g="${g}" data-v="0">⏱ ${esc(L({ en: "Auto", zh: "自動", ko: "자동" }))}</button><button class="${r && r.meta && r.meta.manual ? "on" : ""}" data-act="dman" data-g="${g}" data-v="1">✋ ${esc(L({ en: "Manual", zh: "手動", ko: "수동" }))}</button></span></p>
+      <div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn small yel" href="?${SESSION !== "main" ? "s=" + SESSION + "&" : ""}watch=${g}" target="_blank" rel="noopener">👀 ${esc(L({ en: "Watch both sides", zh: "看雙方畫面", ko: "양쪽 화면 보기" }))}</a><a class="btn small" href="?${SESSION !== "main" ? "s=" + SESSION + "&" : ""}view=${g}" target="_blank" rel="noopener">${esc(tr("tView"))}</a>
       <button class="btn ghost small" data-act="reset" data-v="${g}">${esc(tr("tReset"))}</button></div></section>`;
   }).join(""); DASHG = 0;
   return `${localBar()}<div class="top"><div class="in dash" style="max-width:1240px"><div class="bar"><span>Session: ${esc(SESSION)}</span>${langSelect()}</div><h1>${esc(tr("tTitle"))}</h1>
-    <p>${esc(L({ en: "Student link", zh: "學生連結", ko: "학생 링크" }))}: <b>${esc(studentURL)}</b></p></div></div>
+    <p>${esc(L({ en: "Student link", zh: "學生連結", ko: "학생 링크" }))}: <b>${esc(studentURL)}</b></p>
+    <p>${esc(L({ en: "All groups", zh: "全部組別", ko: "모든 모둠" }))}： <button class="btn small" data-act="dmanall" data-v="0">⏱ ${esc(L({ en: "All auto", zh: "全部自動進行", ko: "모두 자동" }))}</button> <button class="btn small ghost" data-act="dmanall" data-v="1">✋ ${esc(L({ en: "All manual", zh: "全部手動進行", ko: "모두 수동" }))}</button></p></div></div>
     <main class="wrap dash" style="max-width:1240px"><div class="dgrid">${cards}</div></main><div id="modal"></div>`;
+}
+let wallG = Number(WATCH) || 1, wallKo = true, wallCtl = false, wallMeta = null, wallUnsub = null;
+function wallSub() { if (wallUnsub) wallUnsub(); wallUnsub = S.sub(`s/${SESSION}/g/${wallG}/meta`, v => { wallMeta = v; render(); }); }
+function viewWall() {
+  const q = g => `?${SESSION !== "main" ? "s=" + SESSION + "&" : ""}watch=${g}`;
+  const frame = (side, l) => `<div class="wf"><div class="wl ${side}">${esc(L(T[side]))} · ${esc(L({ en: "what students see", zh: "學生看到的畫面", ko: "학생 화면" }))}</div><iframe src="${q(wallG)}&as=${side}&lang=${l}${wallCtl ? "&ctl=1" : ""}" title="${side}"></iframe></div>`;
+  const man = !!(wallMeta && wallMeta.manual);
+  const seg = (act, on, a, b) => `<span class="wseg"><button class="${on ? "" : "on"}" data-act="${act}" data-v="0">${a}</button><button class="${on ? "on" : ""}" data-act="${act}" data-v="1">${b}</button></span>`;
+  return `<div class="wall"><div class="wbar"><b>${esc(L({ en: "Watch a group", zh: "觀看小組", ko: "모둠 보기" }))}</b>
+    ${Array.from({ length: GROUPS }, (_, i) => i + 1).map(g => `<button class="btn small ${g === wallG ? "" : "ghost"}" data-act="wg" data-v="${g}">${g}</button>`).join("")}
+    ${seg("wctl", wallCtl, "👀 只看", "🖐 老師操作")}
+    ${seg("wman", man, "⏱ 自動進行", "✋ 手動進行")}
+    <button class="btn small yel" data-act="wl">${esc(L(T.KR))}：${wallKo ? "한국어 → 中文" : "中文 → 한국어"}</button>
+    <a class="btn small ghost" href="?${SESSION !== "main" ? "s=" + SESSION + "&" : ""}teacher">${esc(tr("tTitle"))}</a></div>
+    <div class="wframes">${frame("TW", "zh")}${frame("KR", wallKo ? "ko" : "zh")}</div></div>`;
 }
 function viewPack(r, g) {
   return `<div class="top"><div class="in"><div class="bar"><span>${esc(tr("groupN", { n: g }))}</span>${langSelect()}</div><h1>${esc(L(school(r).name))}</h1></div></div>
@@ -786,7 +819,7 @@ function viewPack(r, g) {
 }
 
 // 重畫時保留輸入框內容和焦點
-let dashData = null, viewData = null, raf = 0, lastStep;
+let dashData = null, viewData = null, raf = 0, lastStep, lastWall;
 function render() { if (!raf) raf = setTimeout(() => { raf = 0; draw(); }, 16); }
 function draw() {
   const keep = {}; document.querySelectorAll("input[id]").forEach(i => keep[i.id] = i.value);
@@ -796,6 +829,8 @@ function draw() {
   lastStep = stepNow;
   let html;
   if (TEACHER) html = viewDash(dashData);
+  else if (WALL) { html = viewWall(); if (html === lastWall) return; lastWall = html; }
+  else if (SPEC) html = !room ? `<p class="hint" style="padding:20px">…</p>` : (!room.meta || !room.meta.step) ? viewLobby(room) : viewStep(room);
   else if (VIEW) html = viewPack(viewData, VIEW);
   else if (!me || !room || !room.members || !room.members[me.pid]) html = viewJoin();
   else if (!room.meta || !room.meta.step) html = viewLobby(room);
@@ -810,7 +845,7 @@ function draw() {
 // ───────────── 計時器、心跳、倒數 ─────────────
 function tick() {
   const r = room;
-  if (!r || !r.meta || !r.meta.step || TEACHER || VIEW) return;
+  if (!r || !r.meta || !r.meta.step || TEACHER || VIEW || WALL) return;
   const st = STEPS[r.meta.step - 1], el = document.getElementById("timer");
   if (!st || !el) return;
   const ca = closedAt(r), phase = r.meta.step + (ca ? "c" : "o");
@@ -821,13 +856,15 @@ function tick() {
     const an = document.getElementById("autonext"); if (an) an.textContent = tr("autoNext", { s: left });
     // 決議公告時間到：翻頁人自動進下一個議案（翻頁人離線時，其他人 10 秒後代為進行）
     const late = (now() - ca) / 1000 - REVEAL_SEC;
-    if (late >= 0 && r.meta.step < STEPS.length && (isNav(r) || late > 10)) goStep(r.meta.step + 1);
+    if (an && manual(r)) an.textContent = tr("manualNext");
+    if (!SPEC && !manual(r) && late >= 0 && r.meta.step < STEPS.length && (isNav(r) || late > 10)) goStep(r.meta.step + 1);
     return;
   }
   const rem = Math.round(st.min * 60 - (now() - (r.meta.at || now())) / 1000);
   const a = Math.abs(rem), t = `${Math.floor(a / 60)}:${String(a % 60).padStart(2, "0")}`;
-  el.textContent = st.final && rem < 0 ? "0:00" : `${t} ${tr("left")}`;
+  el.textContent = st.final && rem < 0 ? "0:00" : rem < 0 ? `+${t} ${tr("over")}` : `${t} ${tr("left")}`;
   el.classList.toggle("over", rem < 60 && !st.final);
+  const tu = document.getElementById("tu"); if (tu) tu.hidden = !(rem < 0 && manual(r) && !st.final);
 }
 let lastPhase;
 function goStep(n) {
@@ -853,7 +890,7 @@ function heartbeat() {
 // ───────────── 示範玩家（只在試玩模式） ─────────────
 function runBots() {
   const r = room;
-  if (!S.local || !r || !r.meta || !r.meta.step || closedAt(r)) return;
+  if (SPEC || WALL || !S.local || !r || !r.meta || !r.meta.step || closedAt(r)) return;
   if (document.visibilityState !== "visible") return;
   const mem = members(r);
   const bots = mem.filter(m => m.bot), st = STEPS[r.meta.step - 1];
@@ -887,7 +924,7 @@ function addBots() {
 
 // ───────────── 事件 ─────────────
 function setLang(v) {
-  lang = v; lset("ds-lang", v); document.documentElement.lang = v === "zh" ? "zh-Hant" : v;
+  lang = v; if (!SPEC) lset("ds-lang", v); document.documentElement.lang = v === "zh" ? "zh-Hant" : v;
   if (me && room && room.members && room.members[me.pid]) S.update(`${base()}/members/${me.pid}`, { lang: v });
   draw();
 }
@@ -907,6 +944,15 @@ app.addEventListener("keydown", e => {
 });
 app.addEventListener("click", e => {
   const b = e.target.closest("[data-act]"); if (!b) return;
+  if (SPEC && !(CTL && NAV_ACTS.includes(b.dataset.act))) return;
+  if (WALL) {
+    const a = b.dataset.act;
+    if (a === "wg") { wallG = Number(b.dataset.v); wallSub(); draw(); }
+    if (a === "wl") { wallKo = !wallKo; draw(); }
+    if (a === "wctl") { wallCtl = b.dataset.v === "1"; draw(); }
+    if (a === "wman") setManual(wallG, wallMeta, b.dataset.v === "1");
+    return;
+  }
   const a = b.dataset.act, k = b.dataset.k, v = b.dataset.v;
   const r = room;
   const locked = r && r.meta && r.meta.step && closedAt(r);
@@ -955,6 +1001,8 @@ app.addEventListener("click", e => {
       break;
     }
     case "resetyes": S.remove(`s/${SESSION}/g/${v}`); document.getElementById("modal").innerHTML = ""; break;
+    case "dman": { const g = b.dataset.g, d = dashData && (dashData[g] || dashData["" + g]); setManual(g, d && d.meta, v === "1"); break; }
+    case "dmanall": for (let g = 1; g <= GROUPS; g++) { const d = dashData && (dashData[g] || dashData["" + g]); setManual(g, d && d.meta, v === "1"); } break;
     case "resetno": document.getElementById("modal").innerHTML = ""; break;
   }
 });
@@ -971,6 +1019,8 @@ function subscribeRoom() {
   catch (e) { console.error(e); S = LocalStore(); }
   if (TEACHER) S.sub(`s/${SESSION}/g`, v => { dashData = v; render(); });
   else if (VIEW) S.sub(`s/${SESSION}/g/${VIEW}`, v => { viewData = v; render(); });
+  else if (SPEC) subscribeRoom();
+  else if (WALL) wallSub();
   else if (me) subscribeRoom();
   render();
   setInterval(tick, 1000);
