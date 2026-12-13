@@ -18,6 +18,7 @@ Firebase 已設定完成並上線（專案 `dream-school-d82f2`，資料庫在�
 
 - 學生：<https://dream-school-d82f2.web.app/>
 - 老師後台：<https://dream-school-d82f2.web.app/?teacher>，可看到 8 組目前進度、是否超時，以及每組的成品。
+- 老師看雙方畫面：在老師後台每一組都有「👀 看雙方畫面」按鈕，或直接打開 `網址/?watch=組別`（例如 `?watch=3`）。左邊是台灣學生看到的畫面，右邊是韓國學生看到的畫面，會即時更新，只能看不能按。上方可切換組別，韓方畫面可切換韓文／中文。
 - 正式上課前彩排：在網址後面加上 `?s=test`，例如 <https://dream-school-d82f2.web.app/?s=test> 和 <https://dream-school-d82f2.web.app/?s=test&teacher>。彩排資料和正式資料會分開。
 
 ## 流程：創校委員會（11 個議案，約 58 分鐘）
