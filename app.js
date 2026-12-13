@@ -691,7 +691,7 @@ function viewJoin() {
   const stk = stickers.map(([t, c, x, y, r], i) => `<span class="stk ${i > 2 ? "hm" : ""}" style="left:${x}%;top:${y}%;background:${c};--r:${r}deg;animation-delay:-${i * 0.7}s">${esc(t)}</span>`).join("");
   return `<div class="jp"><div class="cover">
     <div class="ghostt" aria-hidden="true">DREAM<br>SCHOOL</div>
-    <div class="bar2"><span class="vol">VOL.03 · 2026</span>${langSelect()}</div>
+    <div class="bar2"><span class="vol">VOL.03 · 2026</span><span class="bar2r"><a class="tchr" href="?${SESSION !== "main" ? "s=" + SESSION + "&" : ""}teacher">👩‍🏫 ${esc(L({ en: "Teacher", zh: "老師入口", ko: "교사용" }))}</a>${langSelect()}</span></div>
     <h1>${({ zh: ["夢想高中", "創校計畫"], ko: ["꿈의 고등학교", "만들기"], en: ["Build Our", "Dream School"] }[lang] || [tr("appTitle")]).map(esc).join("<br>")}</h1>
     <p class="subt">${others.map(esc).join(" · ")}</p>
     <div class="stage">
