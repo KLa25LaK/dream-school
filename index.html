@@ -66,7 +66,7 @@ select{font:inherit;font-size:16px;border-radius:10px;border:0;padding:4px 8px;b
 .tu{display:none;background:var(--yel);color:var(--ink);border-radius:12px;padding:8px 12px;margin:0 0 8px;font-family:"Jua",sans-serif;font-size:18px;text-align:center}
 .tu.show{display:block}
 label{display:block;font-weight:700;margin:14px 0 6px}
-input[type=text]{width:100%;font:inherit;font-size:17px;padding:12px;border-radius:12px;border:2px solid var(--line);background:#fff;color:var(--ink)}
+input[type=text],input[type=password]{width:100%;font:inherit;font-size:17px;padding:12px;border-radius:12px;border:2px solid var(--line);background:#fff;color:var(--ink)}
 .seg{display:grid;grid-template-columns:repeat(auto-fit,minmax(90px,1fr));gap:8px}
 .seg button{min-height:48px;border-radius:12px;border:2px solid var(--line);background:#fff;font-size:18px;color:var(--ink);cursor:pointer}
 .seg button.on{background:var(--yel);border-color:var(--ink)}
@@ -234,13 +234,16 @@ table.tt{border-collapse:collapse;width:100%;min-width:480px;font-size:13px}
 .wseg{display:inline-flex;border:2px solid var(--ink);border-radius:99px;overflow:hidden;vertical-align:middle}
 .wseg button{border:0;background:#fff;color:var(--ink);padding:5px 12px;font-size:14px;cursor:pointer;font-weight:700}
 .wseg button.on{background:var(--ink);color:#fff}
-.tum{margin:0 0 8px;background:var(--yel);border-radius:10px;padding:6px 10px;text-align:center;font-weight:700;animation:pulse 1s infinite alternate}
-@keyframes pulse{from{transform:scale(1)}to{transform:scale(1.02)}}
+.tum{margin:0 0 8px;background:var(--yel);border-radius:10px;padding:6px 10px;text-align:center;font-weight:700;animation:tumpulse 1s infinite alternate}
+@keyframes tumpulse{from{transform:scale(1)}to{transform:scale(1.02)}}
+.pinbox{max-width:380px;margin:60px auto;text-align:center}
+.pinbox input{text-align:center;font-size:24px;letter-spacing:6px;margin:12px 0}
 </style>
 </head>
 <body>
 <div id="app"><p style="padding:20px;text-align:center">Loading… 載入中… 로딩 중…</p></div>
 <div id="cd" hidden></div>
+<div id="modal"></div>
 <script src="content.js"></script>
 <script src="firebase-config.js"></script>
 <script src="app.js"></script>

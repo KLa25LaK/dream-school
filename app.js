@@ -9,6 +9,12 @@ const WATCH = qs.get("watch") && /^[1-8]$/.test(qs.get("watch")) ? qs.get("watch
 const SPEC = WATCH && /^(TW|KR)$/.test(qs.get("as") || "") ? qs.get("as") : null;
 const WALL = WATCH && !SPEC;
 const CTL = SPEC && qs.get("ctl") === "1"; // 老師操作：可以替這組翻頁、表決
+const TEACHER_PIN_HASH = "1iqao4d";
+const pinHash = s => { let h = 2166136261; for (const c of "ds26:" + s) h = Math.imul(h ^ c.charCodeAt(0), 16777619); return (h >>> 0).toString(36); };
+const TAUTH_KEY = "ds-tauth";
+const NEEDS_AUTH = TEACHER || WALL || !!SPEC;
+let tAuthErr = false;
+const tAuthed = () => !NEEDS_AUTH || lget(TAUTH_KEY, "") === TEACHER_PIN_HASH;
 const NAV_ACTS = ["start", "close", "more", "next", "prev", "reveal", "wyrnext", "cd"];
 const manual = r => !!(r && r.meta && r.meta.manual);
 // 切換自動／手動。切回自動時，如果時間已經過了，就從現在開始顯示 30 秒決議公告
@@ -20,17 +26,21 @@ function setManual(g, meta, on) {
 const GROUPS = 8;
 const app = document.getElementById("app");
 const cdEl = document.getElementById("cd");
+const modalEl = document.getElementById("modal");
 
-const store = {
-  get(k, d) { try { const v = sessionStorage.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
-  set(k, v) { try { sessionStorage.setItem(k, JSON.stringify(v)); } catch (e) {} },
-  del(k) { try { sessionStorage.removeItem(k); } catch (e) {} }
-};
+function makeStore(s) {
+  return {
+    get(k, d) { try { const v = s.getItem(k); return v ? JSON.parse(v) : d; } catch (e) { return d; } },
+    set(k, v) { try { s.setItem(k, JSON.stringify(v)); } catch (e) {} },
+    del(k) { try { s.removeItem(k); } catch (e) {} }
+  };
+}
+let store = makeStore(sessionStorage);
 const lget = (k, d) => { try { return localStorage.getItem(k) || d; } catch (e) { return d; } };
 const lset = (k, v) => { try { localStorage.setItem(k, v); } catch (e) {} };
 
 const ME_KEY = "ds-me-" + SESSION;
-let me = SPEC ? { pid: "__spec_" + SPEC, group: Number(WATCH), spec: SPEC } : store.get(ME_KEY, null); // {pid, group}
+let me = SPEC ? { pid: "__spec_" + SPEC, group: Number(WATCH), spec: SPEC } : null; // {pid, group}
 let lang = /^(zh|ko|en)$/.test(qs.get("lang") || "") ? qs.get("lang") : lget("ds-lang", (navigator.language || "en").startsWith("ko") ? "ko" : (navigator.language || "").startsWith("zh") ? "zh" : "en");
 
 const esc = s => String(s ?? "").replace(/[&<>"']/g, c => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
@@ -72,7 +82,15 @@ function LocalStore() {
     },
     set(p, v) { tree = load(); put(p, v); save(); },
     update(p, o) { tree = load(); for (const k in o) put(p + "/" + k, o[k]); save(); },
-    remove(p) { tree = load(); put(p, null); save(); }
+    remove(p) { tree = load(); put(p, null); save(); },
+    tx(p, fn) {
+      tree = load();
+      const cur = get(p);
+      const next = fn(cur === null ? null : JSON.parse(JSON.stringify(cur)));
+      if (next === undefined) return;
+      put(p, next);
+      save();
+    }
   };
 }
 function loadScript(src) { return new Promise((ok, no) => { const s = document.createElement("script"); s.src = src; s.onload = ok; s.onerror = no; document.head.appendChild(s); }); }
@@ -90,7 +108,8 @@ async function FireStore(cfg) {
     sub(p, cb) { const r = db.ref(p); const h = s => cb(s.val()); r.on("value", h); return () => r.off("value", h); },
     set: (p, v) => db.ref(p).set(v),
     update: (p, o) => db.ref(p).update(o),
-    remove: p => db.ref(p).remove()
+    remove: p => db.ref(p).remove(),
+    tx: (p, fn) => db.ref(p).transaction(fn)
   };
 }
 let S;
@@ -246,8 +265,9 @@ function timetable(r, group) {
   const rnd = rng(Number(group || 1) * 977 + 13);
   const pool = [];
   inv.forEach(s => { for (let i = 0; i < Math.max(2, Math.ceil(8 / inv.length)); i++) pool.push({ s, n: 1 }); });
-  const k2 = shuffle(keep.slice(), rnd);
-  for (let i = 0; pool.length < 30; i++) pool.push({ s: k2[i % k2.length], n: 0 });
+  const fallback = keep.length ? keep : inv;
+  const k2 = shuffle(fallback.slice(), rnd);
+  for (let i = 0; pool.length < 30; i++) pool.push({ s: k2[i % k2.length], n: keep.length ? 0 : 1 });
   const st = pick(r, "start", START_TIMES, 1).l[0], ll = pick(r, "lunchlen", LUNCH_LEN, 1).l[0];
   return { slots: shuffle(pool.slice(0, 30), rnd), del: delP.l, start: st.h * 60, lunch: ll };
 }
@@ -264,8 +284,15 @@ function wyrResult(r, i) {
 }
 function policies(r) {
   const out = [];
-  WYR.forEach((q, i) => { const x = wyrResult(r, i); if (x) out.push({ i, x, p: x === "a" ? q.pa : q.pb }); });
-  if (!out.length) { const i = Math.min((r && r.meta && r.meta.wyr) || 0, WYR.length - 1); out.push({ i, x: "a", p: WYR[i].pa, auto: true }); }
+  const inWyr = !!(r && r.meta && r.meta.step === 10 && !closedAt(r));
+  const curWyr = Math.min((r && r.meta && r.meta.wyr) || 0, WYR.length - 1);
+  const rev = !!(r && r.meta && r.meta.rev);
+  WYR.forEach((q, i) => {
+    if (inWyr && i === curWyr && !rev) return;
+    const x = wyrResult(r, i);
+    if (x) out.push({ i, x, p: x === "a" ? q.pa : q.pb });
+  });
+  if (!out.length && !inWyr) out.push({ i: curWyr, x: "a", p: WYR[curWyr].pa, auto: true });
   return out;
 }
 function roleOf(r, m) {
@@ -417,7 +444,8 @@ function packLunch(r) {
   return `<section class="card"><h2>${bi(T.packLunch)}</h2><div class="menu">${m.map((d, i) => `<div><b>${esc(days[i])}</b><span>${esc(L(d[0]))} + ${esc(L(d[1]))}</span></div>`).join("")}</div></section>`;
 }
 function packPolicy(r) {
-  return `<section class="card"><h2>${bi(T.packPolicy)}</h2><ol class="rules">${policies(r).map(x => `<li>${bi(x.p)}</li>`).join("")}</ol></section>`;
+  const ps = policies(r);
+  return `<section class="card"><h2>${bi(T.packPolicy)}</h2>${ps.length ? `<ol class="rules">${ps.map(x => `<li>${bi(x.p)}</li>`).join("")}</ol>` : `<p class="hint">${esc(tr("notYet"))}</p>`}</section>`;
 }
 function packTeacher(r) {
   const nv = pick(r, "sleepy", optsFor(r, "sleepy", SLEEPY), 3).l, mu = pick(r, "like", optsFor(r, "like", LIKE), 3).l;
@@ -570,7 +598,7 @@ const STEPS = [
   },
   {
     min: 6, title: D("Build the campus", "校園建設", "캠퍼스 건설"),
-    do: [D("Budget is limited! Anyone can tap to build or remove a facility.", "預算有限！任何人都可以點設施來蓋或拆。", "예산은 한정! 누구든 시설을 눌러 짓거나 없앨 수 있어요."),
+    do: [D("Budget is limited (later rules & events cost budget too)! Tap to build or remove.", "預算有限（後面的校規和活動也會花預算）！任何人都可以點設施來蓋或拆。", "예산은 한정(뒤의 교칙과 행사에도 예산이 들어요)! 눌러서 짓거나 없앨 수 있어요."),
       D("Agree as a team: what does a good school really need?", "一起商量：一所好學校真正需要什麼？", "함께 정해요: 좋은 학교에 정말 필요한 건?"),
       D("Talk: Which of these does your real school have?", "討論：你們真正的學校有哪些設施？", "토론: 실제 우리 학교에는 어떤 시설이 있나요?")],
     say: ["We need a ___ because ___.", "Let's remove ___. It's too expensive.", "My school has a ___."],
@@ -619,7 +647,7 @@ const STEPS = [
       D("Navigator taps 3-2-1: everyone shows their usual photo pose!", "翻頁人按 3、2、1：大家擺出平常拍照的姿勢！", "진행자가 3, 2, 1을 누르면: 모두 평소 사진 포즈!"),
       D("Vote the official photo pose.", "投票選出官方合照姿勢。", "공식 사진 포즈를 투표해요.")],
     say: ["In Korea / Taiwan, students usually wear ___.", "This pose is popular because ___."],
-    body: r => `<section class="card"><div class="unibox">${uniformSVG(uniformData(r))}<div><h3>${bi(T.uniform)}</h3><p class="hint">${bi(T.ruleTime)}</p></div></div></section>` +
+    body: r => `<section class="card"><div class="unibox">${uniformSVG(uniformData(r))}<div><h3>${bi(T.uniform)}</h3><p class="hint">${bi(manual(r) ? T.ruleTimeM : T.ruleTime)}</p></div></div></section>` +
       fxBlock(r, "u_top", UNI.top, 1, D("Top", "上衣", "상의"), "top") + fxBlock(r, "u_color", UNI.color, 1, D("Color", "顏色", "색")) + fxBlock(r, "u_bottom", UNI.bottom, 1, D("Bottom", "下身", "하의")) + fxBlock(r, "u_acc", UNI.acc, 1, D("Accessory", "配件", "액세서리"), "acc") + fxBlock(r, "u_shoes", UNI.shoes, 1, D("Shoes", "鞋子", "신발"), "shoes") +
       cdButton(r, D("3-2-1 Pose!", "3、2、1 擺姿勢！", "3, 2, 1 포즈!")) + fxBlock(r, "pose", optsFor(r, "pose", POSES), 1, D("Official photo pose", "官方合照姿勢", "공식 사진 포즈"), null, { own: true }),
     hqx: r => uniformSVG(uniformData(r)),
@@ -774,6 +802,19 @@ function viewStep(r) {
     </div></div></nav>`;
 }
 
+function viewTeacherAuth() {
+  const backURL = location.pathname + (SESSION !== "main" ? "?s=" + SESSION : "");
+  return `${localBar()}<div class="top"><div class="in"><div class="bar"><span>${esc(tr("tTitle"))}</span>${langSelect()}</div>
+    <h1>${esc(tr("tPinT"))}</h1>${lang !== "en" ? `<p class="en1">${esc(T.tPinT.en)}</p>` : ""}</div></div>
+    <main class="wrap"><form class="card pinbox" id="pinf" autocomplete="off">
+      <p>${bi(T.tPinD)}</p>
+      <input type="password" id="tpin" inputmode="numeric" maxlength="10" placeholder="••••" autofocus>
+      ${tAuthErr ? `<p class="err">${esc(tr("tPinErr"))}</p>` : ""}
+      <button class="btn big" type="submit">${esc(tr("tPinGo"))}</button>
+      <p class="foot" style="margin-top:16px"><a href="${esc(backURL)}">${esc(tr("tPinBack"))}</a></p>
+    </form></main>`;
+}
+
 function viewDash(all) {
   all = all || {};
   const studentURL = location.origin + location.pathname + (SESSION !== "main" ? "?s=" + SESSION : "");
@@ -793,12 +834,12 @@ function viewDash(all) {
       <div style="display:flex;gap:8px;flex-wrap:wrap"><a class="btn small yel" href="?${SESSION !== "main" ? "s=" + SESSION + "&" : ""}watch=${g}" target="_blank" rel="noopener">👀 ${esc(L({ en: "Watch both sides", zh: "看雙方畫面", ko: "양쪽 화면 보기" }))}</a><a class="btn small" href="?${SESSION !== "main" ? "s=" + SESSION + "&" : ""}view=${g}" target="_blank" rel="noopener">${esc(tr("tView"))}</a>
       <button class="btn ghost small" data-act="reset" data-v="${g}">${esc(tr("tReset"))}</button></div></section>`;
   }).join(""); DASHG = 0;
-  return `${localBar()}<div class="top"><div class="in dash" style="max-width:1240px"><div class="bar"><span>Session: ${esc(SESSION)}</span>${langSelect()}</div><h1>${esc(tr("tTitle"))}</h1>
+  return `${localBar()}<div class="top"><div class="in dash" style="max-width:1240px"><div class="bar"><span>Session: ${esc(SESSION)}</span><span class="bar2r"><button class="btn small ghost" data-act="tlock">🔒 ${esc(tr("tLock"))}</button>${langSelect()}</span></div><h1>${esc(tr("tTitle"))}</h1>
     <p>${esc(L({ en: "Student link", zh: "學生連結", ko: "학생 링크" }))}: <b>${esc(studentURL)}</b></p>
     <p>${esc(L({ en: "All groups", zh: "全部組別", ko: "모든 모둠" }))}： <button class="btn small" data-act="dmanall" data-v="0">⏱ ${esc(L({ en: "All auto", zh: "全部自動進行", ko: "모두 자동" }))}</button> <button class="btn small ghost" data-act="dmanall" data-v="1">✋ ${esc(L({ en: "All manual", zh: "全部手動進行", ko: "모두 수동" }))}</button></p></div></div>
-    <main class="wrap dash" style="max-width:1240px"><div class="dgrid">${cards}</div></main><div id="modal"></div>`;
+    <main class="wrap dash" style="max-width:1240px"><div class="dgrid">${cards}</div></main>`;
 }
-let wallG = Number(WATCH) || 1, wallKo = true, wallCtl = false, wallMeta = null, wallUnsub = null;
+let wallG = Number(WATCH) || 1, wallKo = true, wallCtl = false, wallMeta = null, wallUnsub = null, dashUnsub = null;
 function wallSub() { if (wallUnsub) wallUnsub(); wallUnsub = S.sub(`s/${SESSION}/g/${wallG}/meta`, v => { wallMeta = v; render(); }); }
 function viewWall() {
   const q = g => `?${SESSION !== "main" ? "s=" + SESSION + "&" : ""}watch=${g}`;
@@ -807,34 +848,48 @@ function viewWall() {
   const seg = (act, on, a, b) => `<span class="wseg"><button class="${on ? "" : "on"}" data-act="${act}" data-v="0">${a}</button><button class="${on ? "on" : ""}" data-act="${act}" data-v="1">${b}</button></span>`;
   return `<div class="wall"><div class="wbar"><b>${esc(L({ en: "Watch a group", zh: "觀看小組", ko: "모둠 보기" }))}</b>
     ${Array.from({ length: GROUPS }, (_, i) => i + 1).map(g => `<button class="btn small ${g === wallG ? "" : "ghost"}" data-act="wg" data-v="${g}">${g}</button>`).join("")}
-    ${seg("wctl", wallCtl, "👀 只看", "🖐 老師操作")}
-    ${seg("wman", man, "⏱ 自動進行", "✋ 手動進行")}
+    ${seg("wctl", wallCtl, `👀 ${esc(tr("wViewOnly"))}`, `🖐 ${esc(tr("wTeacherCtl"))}`)}
+    ${seg("wman", man, `⏱ ${esc(tr("wAuto"))}`, `✋ ${esc(tr("wManual"))}`)}
     <button class="btn small yel" data-act="wl">${esc(L(T.KR))}：${wallKo ? "한국어 → 中文" : "中文 → 한국어"}</button>
     <a class="btn small ghost" href="?${SESSION !== "main" ? "s=" + SESSION + "&" : ""}teacher">${esc(tr("tTitle"))}</a></div>
     <div class="wframes">${frame("TW", "zh")}${frame("KR", wallKo ? "ko" : "zh")}</div></div>`;
 }
 function viewPack(r, g) {
-  return `<div class="top"><div class="in"><div class="bar"><span>${esc(tr("groupN", { n: g }))}</span>${langSelect()}</div><h1>${esc(L(school(r).name))}</h1></div></div>
+  return `<div class="top"><div class="in"><div class="bar"><span>${esc(tr("groupN", { n: g }))}</span>${langSelect()}</div><h1>${esc(r ? L(school(r).name) : tr("tEmpty"))}</h1></div></div>
     <main class="wrap">${r ? fullPack(r, g) : `<p class="hint">${esc(tr("tEmpty"))}</p>`}</main>`;
 }
 
 // 重畫時保留輸入框內容和焦點
-let dashData = null, viewData = null, raf = 0, lastStep, lastWall;
+let dashData = null, viewData = null, raf = 0, lastStep, lastWall, lastHtml = null, lastSig = null;
+function roomSig(r) {
+  if (!r) return "";
+  const m = {};
+  for (const [id, v] of Object.entries(r.members || {})) {
+    if (!v) continue;
+    m[id] = Object.assign({}, v, { seen: online(v) ? 1 : 0 });
+  }
+  return JSON.stringify(Object.assign({}, r, { members: m }));
+}
 function render() { if (!raf) raf = setTimeout(() => { raf = 0; draw(); }, 16); }
 function draw() {
+  uidN = 0;
   const keep = {}; document.querySelectorAll("input[id]").forEach(i => keep[i.id] = i.value);
   const ae = document.activeElement && document.activeElement.id, sel = ae && document.activeElement.selectionStart;
   const stepNow = room && room.meta && room.meta.step;
-  const y = stepNow !== lastStep ? 0 : scrollY;
-  lastStep = stepNow;
+  const phaseNow = stepNow ? stepNow + (closedAt(room) ? "c" : "o") : 0;
+  const y = phaseNow !== lastStep ? 0 : scrollY;
+  lastStep = phaseNow;
   let html;
-  if (TEACHER) html = viewDash(dashData);
-  else if (WALL) { html = viewWall(); if (html === lastWall) return; lastWall = html; }
+  if (!tAuthed()) html = viewTeacherAuth();
+  else if (TEACHER) html = viewDash(dashData);
+  else if (WALL) { html = viewWall(); if (html === lastWall) return; lastWall = html; lastHtml = html; app.innerHTML = html; return; }
   else if (SPEC) html = !room ? `<p class="hint" style="padding:20px">…</p>` : (!room.meta || !room.meta.step) ? viewLobby(room) : viewStep(room);
   else if (VIEW) html = viewPack(viewData, VIEW);
   else if (!me || !room || !room.members || !room.members[me.pid]) html = viewJoin();
   else if (!room.meta || !room.meta.step) html = viewLobby(room);
   else html = viewStep(room);
+  if (html === lastHtml) { tick(); return; }
+  lastHtml = html;
   app.innerHTML = html;
   for (const id in keep) { const el = document.getElementById(id); if (el) el.value = keep[id]; }
   if (ae) { const el = document.getElementById(ae); if (el && el.tagName === "INPUT") { el.focus(); try { el.setSelectionRange(sel, sel); } catch (e) {} } }
@@ -845,7 +900,10 @@ function draw() {
 // ───────────── 計時器、心跳、倒數 ─────────────
 function tick() {
   const r = room;
-  if (!r || !r.meta || !r.meta.step || TEACHER || VIEW || WALL) return;
+  if (!r || TEACHER || VIEW || WALL || !tAuthed()) return;
+  const sig = roomSig(r);
+  if (lastSig !== null && sig !== lastSig) { lastSig = sig; render(); return; }
+  if (!r.meta || !r.meta.step) return;
   const st = STEPS[r.meta.step - 1], el = document.getElementById("timer");
   if (!st || !el) return;
   const ca = closedAt(r), phase = r.meta.step + (ca ? "c" : "o");
@@ -869,8 +927,12 @@ function tick() {
 let lastPhase;
 function goStep(n) {
   if (!room || !room.meta || room.meta.step === n) return;
+  const t = now();
   room.meta.step = n;
-  S.update(`${base()}/meta`, { step: n, at: now(), closedAt: null, rev: false });
+  room.meta.at = t;
+  room.meta.closedAt = null;
+  room.meta.rev = false;
+  S.update(`${base()}/meta`, { step: n, at: t, closedAt: null, rev: false });
   scrollTo(0, 0);
 }
 function cdTick() {
@@ -900,6 +962,11 @@ function runBots() {
       if (sp.done) { if (!(r.done && r.done[sp.done] && r.done[sp.done][b.id])) { S.set(`${base()}/done/${sp.done}/${b.id}`, true); return; } continue; }
       if (sp.learn) {
         const cur = r.lang && r.lang[sp.learn], teach = sp.learn === "zh" ? "TW" : "KR";
+        const list = sp.learn === "zh" ? PHRASES_ZH : PHRASES_KO;
+        if (!cur && b.side === teach) { S.set(`${base()}/lang/${sp.learn}`, shuffle(list.slice(), Math.random)[0].id); return; }
+        if (cur && b.side === teach && me && arr(r.learn && r.learn[sp.learn] && r.learn[sp.learn][me.pid]).includes(cur) && !((r.stars && r.stars[sp.learn] && r.stars[sp.learn][me.pid]) || 0)) {
+          S.set(`${base()}/stars/${sp.learn}/${me.pid}`, 1); return;
+        }
         if (cur && b.side !== teach && !arr(r.learn && r.learn[sp.learn] && r.learn[sp.learn][b.id]).includes(cur)) { S.set(`${base()}/learn/${sp.learn}/${b.id}`, arr(r.learn && r.learn[sp.learn] && r.learn[sp.learn][b.id]).concat(cur)); return; }
         continue;
       }
@@ -926,10 +993,27 @@ function addBots() {
 function setLang(v) {
   lang = v; if (!SPEC) lset("ds-lang", v); document.documentElement.lang = v === "zh" ? "zh-Hant" : v;
   if (me && room && room.members && room.members[me.pid]) S.update(`${base()}/members/${me.pid}`, { lang: v });
+  lastHtml = null;
   draw();
 }
 app.addEventListener("change", e => { if (e.target.id === "langsel") setLang(e.target.value); });
 app.addEventListener("submit", e => {
+  if (e.target.id === "pinf") {
+    e.preventDefault();
+    const inp = document.getElementById("tpin");
+    if (inp && pinHash(inp.value.trim()) === TEACHER_PIN_HASH) {
+      tAuthErr = false;
+      lset(TAUTH_KEY, TEACHER_PIN_HASH);
+      lastHtml = null;
+      startMode();
+      draw();
+    } else {
+      tAuthErr = true;
+      lastHtml = null;
+      draw();
+    }
+    return;
+  }
   if (e.target.id !== "joinf") return;
   e.preventDefault();
   const name = document.getElementById("jn").value.trim(), native = document.getElementById("jnat").value.trim();
@@ -942,8 +1026,14 @@ app.addEventListener("submit", e => {
 app.addEventListener("keydown", e => {
   if (e.key === "Enter" && e.target.id && e.target.id.startsWith("own-")) { e.preventDefault(); const b = e.target.parentElement.querySelector("button"); if (b) b.click(); }
 });
+modalEl.addEventListener("click", e => {
+  const b = e.target.closest("[data-act]"); if (!b) return;
+  if (b.dataset.act === "resetyes" && tAuthed()) { S.remove(`s/${SESSION}/g/${b.dataset.v}`); modalEl.innerHTML = ""; }
+  if (b.dataset.act === "resetno") modalEl.innerHTML = "";
+});
 app.addEventListener("click", e => {
   const b = e.target.closest("[data-act]"); if (!b) return;
+  if (!tAuthed()) return;
   if (SPEC && !(CTL && NAV_ACTS.includes(b.dataset.act))) return;
   if (WALL) {
     const a = b.dataset.act;
@@ -975,16 +1065,22 @@ app.addEventListener("click", e => {
     case "close": if (isNav(r)) S.update(`${base()}/meta`, { closedAt: now() }); break;
     case "more": if (isNav(r)) { const st = STEPS[r.meta.step - 1]; S.update(`${base()}/meta`, { closedAt: null, at: now() - (st.min - 1) * 60000 }); } break;
     case "build": {
-      const cur = r.build && r.build[v];
-      if (cur) { S.set(`${base()}/build/${v}`, null); break; }
       const f = FACILITIES.find(x => x.id === v);
-      if (f && stats(r, r.meta.step)[3] >= f.cost) S.set(`${base()}/build/${v}`, me.pid);
+      if (!f) break;
+      S.tx(`${base()}/build`, cur => {
+        cur = cur && typeof cur === "object" ? Object.assign({}, cur) : {};
+        if (cur[v]) { delete cur[v]; return Object.keys(cur).length ? cur : null; }
+        const spent = FACILITIES.reduce((sum, x) => sum + (cur[x.id] ? x.cost : 0), 0);
+        if (spent + f.cost > 100) return;
+        cur[v] = me.pid;
+        return cur;
+      });
       break;
     }
     case "bots": addBots(); break;
     case "next": if (isNav(r) && r.meta.step < STEPS.length) goStep(r.meta.step + 1); break;
     case "prev": if (isNav(r) && r.meta.step > 1) goStep(r.meta.step - 1); break;
-    case "cd": S.update(`${base()}/meta`, { cd: now() + 600 }); break;
+    case "cd": if (isNav(r)) S.update(`${base()}/meta`, { cd: now() + 600 }); break;
     case "teach": S.set(`${base()}/lang/${b.dataset.l}`, v); break;
     case "learned": {
       const l = b.dataset.l, cur = arr(r.learn && r.learn[l] && r.learn[l][me.pid]);
@@ -992,24 +1088,56 @@ app.addEventListener("click", e => {
       break;
     }
     case "star": { const l = b.dataset.l, p = b.dataset.p, n = (r.stars && r.stars[l] && r.stars[l][p]) || 0; S.set(`${base()}/stars/${l}/${p}`, n + 1); break; }
-    case "reveal": S.update(`${base()}/meta`, { rev: true }); break;
-    case "wyrnext": S.update(`${base()}/meta`, { wyr: Math.min((r.meta.wyr || 0) + 1, WYR.length - 1), rev: false }); break;
-    case "leave": if (me) S.remove(`${base()}/members/${me.pid}`); store.del(ME_KEY); me = null; if (unsub) unsub(); room = null; draw(); break;
-    case "reset": {
-      const m = document.getElementById("modal");
-      m.innerHTML = `<div class="modal"><div class="card"><p>${esc(tr("tResetQ", { n: v }))}</p><div style="display:flex;gap:8px"><button class="btn" data-act="resetyes" data-v="${v}" style="background:var(--kr)">${esc(tr("yes"))}</button><button class="btn ghost" data-act="resetno">${esc(tr("cancel"))}</button></div></div></div>`;
+    case "reveal": if (isNav(r)) S.update(`${base()}/meta`, { rev: true }); break;
+    case "wyrnext": if (isNav(r)) S.update(`${base()}/meta`, { wyr: Math.min((r.meta.wyr || 0) + 1, WYR.length - 1), rev: false }); break;
+    case "leave": {
+      if (me && r) {
+        const up = {};
+        up[`members/${me.pid}`] = null;
+        for (const vk of Object.keys(r.v || {})) if (r.v[vk] && r.v[vk][me.pid] !== undefined) up[`v/${vk}/${me.pid}`] = null;
+        for (const ok of Object.keys(r.own || {})) if (r.own[ok] && r.own[ok][me.pid] !== undefined) up[`own/${ok}/${me.pid}`] = null;
+        for (const dk of Object.keys(r.done || {})) if (r.done[dk] && r.done[dk][me.pid] !== undefined) up[`done/${dk}/${me.pid}`] = null;
+        for (const lk of Object.keys(r.learn || {})) if (r.learn[lk] && r.learn[lk][me.pid] !== undefined) up[`learn/${lk}/${me.pid}`] = null;
+        S.update(base(), up);
+      } else if (me) S.remove(`${base()}/members/${me.pid}`);
+      store.del(ME_KEY); me = null; if (unsub) { unsub(); unsub = null; } room = null; lastSig = null; lastHtml = null; draw();
       break;
     }
-    case "resetyes": S.remove(`s/${SESSION}/g/${v}`); document.getElementById("modal").innerHTML = ""; break;
+    case "reset": {
+      modalEl.innerHTML = `<div class="modal"><div class="card"><p>${esc(tr("tResetQ", { n: v }))}</p><div style="display:flex;gap:8px"><button class="btn" data-act="resetyes" data-v="${v}" style="background:var(--kr)">${esc(tr("yes"))}</button><button class="btn ghost" data-act="resetno">${esc(tr("cancel"))}</button></div></div></div>`;
+      break;
+    }
     case "dman": { const g = b.dataset.g, d = dashData && (dashData[g] || dashData["" + g]); setManual(g, d && d.meta, v === "1"); break; }
     case "dmanall": for (let g = 1; g <= GROUPS; g++) { const d = dashData && (dashData[g] || dashData["" + g]); setManual(g, d && d.meta, v === "1"); } break;
-    case "resetno": document.getElementById("modal").innerHTML = ""; break;
+    case "tlock": {
+      lset(TAUTH_KEY, "");
+      if (dashUnsub) { dashUnsub(); dashUnsub = null; }
+      if (wallUnsub) { wallUnsub(); wallUnsub = null; }
+      if (unsub) { unsub(); unsub = null; }
+      dashData = null; wallMeta = null; room = null; lastSig = null; lastHtml = null; lastWall = null; modalEl.innerHTML = "";
+      draw();
+      break;
+    }
   }
 });
 
 function subscribeRoom() {
   if (unsub) unsub();
-  unsub = S.sub(base(), v => { room = v; render(); });
+  lastSig = null;
+  unsub = S.sub(base(), v => {
+    room = v;
+    const sig = roomSig(v);
+    if (sig !== lastSig) { lastSig = sig; render(); }
+  });
+}
+
+function startMode() {
+  if (!tAuthed()) return;
+  if (TEACHER) { if (dashUnsub) dashUnsub(); dashUnsub = S.sub(`s/${SESSION}/g`, v => { dashData = v; render(); }); }
+  else if (VIEW) S.sub(`s/${SESSION}/g/${VIEW}`, v => { viewData = v; render(); });
+  else if (SPEC) subscribeRoom();
+  else if (WALL) wallSub();
+  else if (me) subscribeRoom();
 }
 
 // ───────────── 啟動 ─────────────
@@ -1017,17 +1145,15 @@ function subscribeRoom() {
   document.documentElement.lang = lang === "zh" ? "zh-Hant" : lang;
   try { S = window.FIREBASE_CONFIG ? await FireStore(window.FIREBASE_CONFIG) : LocalStore(); }
   catch (e) { console.error(e); S = LocalStore(); }
-  if (TEACHER) S.sub(`s/${SESSION}/g`, v => { dashData = v; render(); });
-  else if (VIEW) S.sub(`s/${SESSION}/g/${VIEW}`, v => { viewData = v; render(); });
-  else if (SPEC) subscribeRoom();
-  else if (WALL) wallSub();
-  else if (me) subscribeRoom();
+  store = makeStore(S.local ? sessionStorage : localStorage);
+  if (!SPEC) me = store.get(ME_KEY, null);
+  startMode();
   render();
   setInterval(tick, 1000);
   setInterval(cdTick, 200);
   setInterval(heartbeat, 10000);
   setInterval(runBots, 1200);
-  setInterval(() => { if (TEACHER) render(); }, 5000);
+  setInterval(() => { if (TEACHER && tAuthed()) render(); }, 5000);
 })();
 }
 
